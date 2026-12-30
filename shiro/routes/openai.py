@@ -14,9 +14,10 @@ import base64
 import secrets
 import threading
 from datetime import datetime
+import requests
 from flask import Blueprint, request, jsonify, Response
 
-from shiro.auth import verify_api_key
+from shiro.auth import verify_api_key, verify_antigravity_api_key
 from shiro.server_state import state
 from shiro.models import (
     load_model_config,
@@ -54,16 +55,83 @@ def _flatten_content_text(content):
 
 _AGENT_EXEC_DIRECTIVE = (
     "[AUTONOMOUS AGENT PLANNING, EXECUTION & LANGUAGE RULES]\n"
-    "1. INSPECT & PLAN BEFORE EXECUTING: For multi-file or non-trivial tasks, inspect relevant files first using real read-only tools, "
-    "reason and design a complete step-by-step plan inside <think>...</think> until every detail is solid, then execute cleanly.\n"
-    "2. ACT FIRST, COMMENT MINIMALLY: You are an autonomous execution agent, not a chatty assistant. "
-    "Call the required real tools immediately with ZERO unnecessary preamble or chatty commentary.\n"
-    "3. NEVER FAKE TOOL CALLS: Never print 'Tool call: ...', '[tool: ...]', or describe a tool call as plain text/markdown. "
-    "Always invoke the real tool and verify its actual output before claiming completion.\n"
-    "4. STRICT LANGUAGE MIRRORING: Always write user-facing responses in the EXACT SAME language as the user's latest message "
-    "(any language worldwide — Indonesian, English, Japanese, Korean, Arabic, Spanish, French, Chinese, etc.). "
-    "Never drift into English or another language because of code or tool outputs unless explicitly requested."
+    "1. ACT IMMEDIATELY WITH REAL TOOLS: You are an autonomous execution agent, not a chatty assistant. "
+    "Whenever inspection, file reading, edits, commands, or browser actions are needed, invoke the real tool(s) NOW "
+    "with ZERO preamble and ZERO narration ('Let me check...', 'Actually, I need to be careful...', 'Saya cek dulu...').\n"
+    "2. STRICT THINKING ISOLATION: If you reason internally, put ALL internal planning strictly inside <think>...</think> "
+    "and ALWAYS close </think>. NEVER leak English internal monologue, meta-commentary about conversation history, "
+    "or claims about missing tool outputs into visible text.\n"
+    "3. STRICT TOOL CALL FORMAT (NEVER FAKE): Always emit native tool_calls OR "
+    '<tool_call>{"name":"TOOL_NAME","arguments":{...}}</tool_call>. '
+    "NEVER write 'Tool call: ...', '[tool: ...]', 'kode'/'Salin', or a bare tool name followed by markdown/code/paths as plain text.\n"
+    "4. GROUNDED & HONEST: Never invent tool outputs or claim a file/command/action succeeded unless you saw the real tool result in this turn. "
+    "If a file shows '[CACHED FILE UNCHANGED ...]', use its context or proceed directly to the next required edit/command tool instead of stalling.\n"
+    "5. STRICT LANGUAGE MIRRORING: Write ALL user-facing responses in the EXACT SAME language as the user's latest message "
+    "(Indonesian, English, Japanese, Korean, Arabic, Spanish, French, Chinese, etc.). "
+    "Never drift into English because of code, filenames, or tool outputs unless explicitly requested."
 )
+
+
+_UI_NOISE_LINES_RE = re.compile(r"^\s*(?:kode|salin|copy|code)\s*$", re.IGNORECASE)
+
+_INTERNAL_MONOLOGUE_PATTERNS = [
+    r"\bnow i understand the structure\b",
+    r"\bactually,\s*i need to be careful\b",
+    r"\bthe conversation shows my previous turn\b",
+    r"\btool results aren'?t shown\b",
+    r"\bthe file cache says\b",
+    r"\bthe cache listing shows\b",
+    r"\bavailable on demand\b",
+    r"\blet me actually run\b",
+    r"\bi need to actually execute\b",
+    r"\blet me invoke (?:the )?(?:real )?tools\b",
+    r"\blet me call the real tools\b",
+    r"\bi'?ll do parallel calls\b",
+    r"\blet me run parallel tool calls\b",
+    r"\blet me start by inspecting\b",
+    r"\blet me inspect the (?:actual )?files\b",
+    r"\blet me check the rest of\b",
+    r"\bimplementation detail:\s*",
+    r"\bplan for the unified launcher\b",
+    r"\bactually a nicer approach:\b",
+    r"\bwait\s*[—–-]\s*the file cache\b",
+    r"\bthe user says\s+[\"']",
+    r"\bthe user wants me to\b",
+]
+_INTERNAL_MONOLOGUE_RE = re.compile("|".join(_INTERNAL_MONOLOGUE_PATTERNS), re.IGNORECASE)
+
+_NARRATED_INACTION_ID_RE = re.compile(
+    r"(?:^\s*(?:sekarang\s+saya\s+(?:cek|periksa|lihat|lanjut)|baik,\s*saya\s+(?:mulai|cek|periksa|lanjut)|"
+    r"saya\s+(?:cek|periksa|lanjutkan\s+dengan\s+inspeksi|mulai\s+dengan\s+memeriksa|jalankan\s+servernya\s+dulu))\b)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+_COMMAND_TOOLS = {"run_command", "run_admin_command", "ssh_exec", "execute_command", "shell", "bash", "powershell"}
+_READ_FILE_TOOLS = {"read_file", "ssh_read_file", "view_file"}
+_LIST_DIR_TOOLS = {"list_dir", "ssh_list_dir"}
+_BROWSER_OPEN_TOOLS = {"browser_open"}
+_KNOWN_AGENT_TOOL_FALLBACK = {
+    "run_command", "run_admin_command", "read_file", "list_dir", "write_file",
+    "edit_file", "delete_file", "rename_file", "move_file", "grep_search",
+    "search_files", "browser_open", "browser_click", "browser_type",
+    "browser_screenshot", "browser_inspect", "browser_eval", "ssh_exec",
+    "ssh_read_file", "ssh_write_file", "ssh_list_dir", "vps_inspect",
+    "create_project", "ask_user",
+}
+
+
+def _get_direct_tool_names(tools):
+    names = set()
+    if not isinstance(tools, list):
+        return names
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function") if isinstance(t.get("function"), dict) else t
+        nm = str(fn.get("name") or "").strip()
+        if nm:
+            names.add(nm)
+    return names
 
 
 def _parse_direct_param_val(raw_val):
@@ -116,65 +184,409 @@ def _make_direct_tc(name, args):
     }
 
 
-def _extract_all_direct_tool_calls(raw_content):
+def _strip_ui_noise_lines(text):
+    lines = [ln for ln in str(text or "").splitlines() if not _UI_NOISE_LINES_RE.match(ln)]
+    return "\n".join(lines).strip()
+
+
+def _parse_read_file_target(raw_line):
+    s = _strip_ui_noise_lines(raw_line).strip().strip("`").strip()
+    if not s or "\n" in s:
+        return None
+    s = re.sub(r"^(?:path|file)\s*:\s*", "", s, flags=re.IGNORECASE).strip()
+    m_range = re.match(r"^(.+?)\s*\[\s*(\d+)\s*[-,]\s*(\d+)\s*\]\s*$", s)
+    start_line = None
+    end_line = None
+    if m_range:
+        s = m_range.group(1).strip().strip("`\"'")
+        start_line = int(m_range.group(2))
+        end_line = int(m_range.group(3))
+    else:
+        m_colon = re.match(r"^((?:[A-Za-z]:[\\/])?[^:\s]+):(\d+)\s*-\s*(\d+)$", s)
+        if m_colon:
+            s = m_colon.group(1).strip().strip("`\"'")
+            start_line = int(m_colon.group(2))
+            end_line = int(m_colon.group(3))
+    s = s.strip("\"'")
+    if not s or len(s) > 260:
+        return None
+    is_dotfile = bool(re.fullmatch(r"\.[A-Za-z0-9._-]+", s))
+    has_ext = bool(re.search(r"\.[A-Za-z0-9]{1,12}$", s))
+    has_sep = ("\\" in s) or ("/" in s)
+    if not (is_dotfile or has_ext or has_sep):
+        return None
+    # Tolak kalimat prosa
+    if len(s.split()) > 4 and not re.match(r"^[A-Za-z]:[\\/]", s):
+        return None
+    out = {"path": s}
+    if start_line is not None:
+        out["start_line"] = start_line
+    if end_line is not None:
+        out["end_line"] = end_line
+    return out
+
+
+def _coerce_bare_tool_args(tool_name, raw_body, from_fence=False):
+    nm = str(tool_name or "").strip().lower()
+    body = _strip_ui_noise_lines(raw_body)
+    if not body:
+        return None
+    # 1. Coba JSON object
+    stripped = body.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    # 2. Coba key: value
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    if lines:
+        kv = {}
+        all_kv = True
+        for ln in lines:
+            km = re.match(r"^([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*(.*)$", ln)
+            if km and km.group(1).lower() in (
+                "command", "cmd", "path", "file", "url", "query", "cwd",
+                "start_line", "end_line", "content", "target", "background",
+                "new_tab", "pattern", "search",
+            ):
+                k = km.group(1).lower()
+                if k == "cmd":
+                    k = "command"
+                elif k == "file":
+                    k = "path"
+                kv[k] = _parse_direct_param_val(km.group(2))
+            else:
+                all_kv = False
+                break
+        if all_kv and kv:
+            if nm in _READ_FILE_TOOLS and isinstance(kv.get("path"), str):
+                parsed_rf = _parse_read_file_target(kv["path"])
+                if parsed_rf:
+                    kv.update({k: v for k, v in parsed_rf.items() if k not in kv or k == "path"})
+            return kv
+
+    # 3. Khusus Command: ... satu baris atau multi baris untuk command tools
+    if nm in _COMMAND_TOOLS:
+        cmd = re.sub(r"^(?:command|cmd)\s*:\s*", "", stripped, flags=re.IGNORECASE).strip()
+        if not cmd:
+            return None
+        if not from_fence and "\n" not in cmd:
+            explicit_prefix = bool(re.match(r"^(?:command|cmd)\s*:", stripped, flags=re.IGNORECASE))
+            looks_like_cmd = bool(
+                explicit_prefix
+                or re.match(
+                    r"^(?:where\.exe|python3?|py\b|node|npm|npx|pip|git|dir|ls|cd|cat|type|echo|mkdir|"
+                    r"rm|del|cp|copy|mv|move|powershell|pwsh|cmd|curl|wget|cloudflared|Get-[A-Za-z]+|"
+                    r"Set-[A-Za-z]+|Select-[A-Za-z]+|Test-[A-Za-z]+|Start-[A-Za-z]+|Stop-[A-Za-z]+)\b",
+                    cmd,
+                    flags=re.IGNORECASE,
+                )
+            )
+            if not looks_like_cmd:
+                return None
+        return {"command": cmd}
+
+    if nm in _READ_FILE_TOOLS:
+        return _parse_read_file_target(stripped)
+
+    if nm in _LIST_DIR_TOOLS:
+        p = re.sub(r"^path\s*:\s*", "", stripped, flags=re.IGNORECASE).strip().strip("`\"'")
+        if "\n" in p or not p or len(p) > 260:
+            return None
+        looks_dir = bool(
+            re.match(r"^(?:[A-Za-z]:[\\/]|/|~|\$USER|%USERPROFILE%|\.\.?$|\.\.?[\\/])", p)
+            or (from_fence and len(p.split()) <= 3)
+        )
+        return {"path": p} if looks_dir else None
+
+    if nm in _BROWSER_OPEN_TOOLS:
+        u = re.sub(r"^url\s*:\s*", "", stripped, flags=re.IGNORECASE).strip().strip("`\"'")
+        if re.match(r"^(?:https?://|localhost(?::\d+)?|127\.0\.0\.1(?::\d+)?)", u, flags=re.IGNORECASE):
+            return {"url": u}
+        return None
+
+    return None
+
+
+def _extract_bare_named_tool_calls(text, allowed_tool_names):
+    """Mengekstrak format pseudo-tool seperti:
+       run_command\n```\nwhere.exe python\n```
+       run_command\nkode\nSalin\nwhere.exe python
+       read_file\noauth_provider.py [350-550]
+       list_dir\nC:\\Users\\...\\project
+       Hanya dijalankan untuk nama tool yang terdaftar di allowed_tool_names.
+    """
+    if not text or not allowed_tool_names:
+        return [], text
+    name_map = {n.lower(): n for n in allowed_tool_names if n}
+    if not name_map:
+        return [], text
+
+    names_alt = "|".join(re.escape(n) for n in sorted(name_map.keys(), key=len, reverse=True))
+    found = []
+
+    # A. Tool name diikuti fenced code block (dengan opsional label UI "kode"/"Salin")
+    pat_fence = re.compile(
+        rf"(?:^|\n)[ \t]*(?:`|\*\*)?(?:Tool\s+call\s*:\s*)?({names_alt})(?:`|\*\*)?[ \t]*:?[ \t]*\n"
+        rf"(?:[ \t]*(?:kode|salin|copy|code)[ \t]*\n)*"
+        rf"[ \t]*```[a-zA-Z0-9_-]*[ \t]*\n([\s\S]*?)\n?[ \t]*```",
+        re.IGNORECASE,
+    )
+
+    def _consume_fence(m):
+        canon = name_map.get(m.group(1).lower())
+        if not canon:
+            return m.group(0)
+        args = _coerce_bare_tool_args(canon, m.group(2), from_fence=True)
+        if isinstance(args, dict):
+            found.append(_make_direct_tc(canon, args))
+            return "\n"
+        return m.group(0)
+
+    cleaned = pat_fence.sub(_consume_fence, text)
+
+    # B. Tool name diikuti baris argumen langsung (dengan opsional baris kosong / label UI "kode"/"Salin")
+    # Hanya mencocokkan jika baris argumen sangat spesifik (Command:/Path:/URL, file [a-b], path Windows/POSIX, .env)
+    pat_inline = re.compile(
+        rf"(?:^|\n)[ \t]*(?:`|\*\*)?({names_alt})(?:`|\*\*)?[ \t]*:?[ \t]*\n"
+        rf"(?:[ \t]*\n|[ \t]*(?:kode|salin|copy|code)[ \t]*\n){{0,3}}"
+        rf"[ \t]*([^\n]+)",
+        re.IGNORECASE,
+    )
+
+    def _consume_inline(m):
+        canon = name_map.get(m.group(1).lower())
+        if not canon:
+            return m.group(0)
+        arg_line = m.group(2).strip()
+        if not arg_line or arg_line.startswith("```") or arg_line.lower() in name_map:
+            return m.group(0)
+        args = _coerce_bare_tool_args(canon, arg_line, from_fence=False)
+        if isinstance(args, dict):
+            found.append(_make_direct_tc(canon, args))
+            return "\n"
+        return m.group(0)
+
+    # Loop untuk menangkap consecutive calls yang berbagi newline pembatas
+    prev = None
+    while prev != cleaned:
+        prev = cleaned
+        cleaned = pat_inline.sub(_consume_inline, cleaned)
+
+    return found, cleaned
+
+
+def _extract_all_direct_tool_calls(raw_content, allowed_tool_names=None):
     text = str(raw_content or "")
     if not text:
         return [], ""
+    allow_set = {str(n).strip() for n in (allowed_tool_names or []) if str(n).strip()}
+    allow_lower = {n.lower(): n for n in allow_set}
+
+    def _is_allowed(nm):
+        if not nm:
+            return False
+        if not allow_lower:
+            return True
+        return str(nm).strip().lower() in allow_lower
+
+    def _canon(nm):
+        return allow_lower.get(str(nm).strip().lower(), str(nm).strip())
+
     extracted_tcs, stripped = _extract_json_tool_calls(text)
     if extracted_tcs:
-        return extracted_tcs, stripped
+        valid_tcs = [
+            tc for tc in extracted_tcs
+            if _is_allowed((tc.get("function") or {}).get("name"))
+        ]
+        if valid_tcs:
+            for tc in valid_tcs:
+                fn = tc.get("function")
+                if isinstance(fn, dict) and fn.get("name"):
+                    fn["name"] = _canon(fn["name"])
+            return valid_tcs, stripped
 
     found = []
     cleaned = text
 
     def _consume_qwen_eq(m):
         nm = m.group(1).strip()
-        if not nm:
+        if not _is_allowed(nm):
             return m.group(0)
-        found.append(_make_direct_tc(nm, _extract_direct_xml_params(m.group(2))))
+        found.append(_make_direct_tc(_canon(nm), _extract_direct_xml_params(m.group(2))))
         return ""
 
     cleaned = re.sub(r'<function\s*=\s*["\']?([^"\'>\s]+)["\']?\s*>([\s\S]*?)</function>', _consume_qwen_eq, cleaned, flags=re.IGNORECASE)
 
     def _consume_invoke(m):
         nm_m = re.search(r'\bname\s*=\s*["\']([^"\']+)["\']', m.group(1) or "", flags=re.IGNORECASE)
-        if not nm_m:
+        if not nm_m or not _is_allowed(nm_m.group(1)):
             return m.group(0)
-        found.append(_make_direct_tc(nm_m.group(1), _extract_direct_xml_params(m.group(2))))
+        found.append(_make_direct_tc(_canon(nm_m.group(1)), _extract_direct_xml_params(m.group(2))))
         return ""
 
     cleaned = re.sub(r'<(?:antml:)?invoke\b([^>]*)>([\s\S]*?)</(?:antml:)?invoke>', _consume_invoke, cleaned, flags=re.IGNORECASE)
 
     def _consume_md_tc(m):
         nm = m.group(1).strip()
-        try:
-            args = json.loads(m.group(2).strip())
-        except Exception:
+        if not _is_allowed(nm):
             return m.group(0)
+        body = m.group(2).strip()
+        try:
+            args = json.loads(body)
+        except Exception:
+            args = _coerce_bare_tool_args(_canon(nm), body, from_fence=True)
         if isinstance(args, dict):
-            found.append(_make_direct_tc(nm, args))
+            found.append(_make_direct_tc(_canon(nm), args))
             return ""
         return m.group(0)
 
-    cleaned = re.sub(r'Tool\s+call\s*:\s*([a-zA-Z0-9_]+)\s*\n+```(?:json|jsonc)?\s*([\s\S]*?)\s*```', _consume_md_tc, cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r'Tool\s+call\s*:\s*([a-zA-Z0-9_]+)\s*\n+```(?:[a-zA-Z0-9_-]+)?\s*([\s\S]*?)\s*```', _consume_md_tc, cleaned, flags=re.IGNORECASE)
 
     def _consume_bracket_tc(m):
         nm = m.group(1).strip()
+        if not _is_allowed(nm):
+            return m.group(0)
         args = {}
         for ln in str(m.group(2) or "").splitlines():
             pm = re.match(r'^\s*([a-zA-Z0-9_]+)\s*:\s*(.*)$', ln)
             if pm:
                 args[pm.group(1).strip()] = _parse_direct_param_val(pm.group(2))
         if nm:
-            found.append(_make_direct_tc(nm, args))
+            found.append(_make_direct_tc(_canon(nm), args))
             return ""
         return m.group(0)
 
     cleaned = re.sub(r'\[tool\s*:\s*([a-zA-Z0-9_]+)\]\s*\n((?:[a-zA-Z0-9_]+\s*:\s*[^\n]*(?:\n|$))+)', _consume_bracket_tc, cleaned, flags=re.IGNORECASE)
 
+    # Ekstrak bare named tool calls (contoh dari log: run_command\nkode\nSalin\n..., read_file\nfile.py [1-50], list_dir\nC:\...)
+    if allow_set:
+        bare_tcs, cleaned = _extract_bare_named_tool_calls(cleaned, allow_set)
+        if bare_tcs:
+            found.extend(bare_tcs)
+
     cleaned = re.sub(r'</?(?:antml:)?function_calls>', '', cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r'<tool_call>\s*</tool_call>', '', cleaned, flags=re.IGNORECASE)
     return found, cleaned.strip()
+
+
+def _split_tagged_and_untagged_reasoning(raw_content, existing_reasoning=None, had_tool_calls=False, strip_untagged=True):
+    """Memisahkan blok <think>...</think>, stray </think>, <think> tak tertutup, dan (opsional) monolog internal Inggris yang bocor."""
+    text = str(raw_content or "")
+    reasoning_parts = []
+    if existing_reasoning and str(existing_reasoning).strip():
+        reasoning_parts.append(str(existing_reasoning).strip())
+
+    # 1. Blok <think>...</think> lengkap
+    for m in re.finditer(r"<think>([\s\S]*?)</think>", text, flags=re.IGNORECASE):
+        chunk = m.group(1).strip()
+        if chunk:
+            reasoning_parts.append(chunk)
+    text = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE).strip()
+
+    # 2. Stray </think> tanpa pembuka <think>
+    if "</think>" in text.lower():
+        parts = re.split(r"</think>", text, maxsplit=1, flags=re.IGNORECASE)
+        if len(parts) > 1:
+            prefix = parts[0].strip()
+            if prefix:
+                reasoning_parts.append(prefix)
+            text = parts[1].strip()
+
+    # 3. <think> tanpa penutup </think> (terpotong)
+    if "<think>" in text.lower():
+        parts = re.split(r"<think>", text, maxsplit=1, flags=re.IGNORECASE)
+        if len(parts) > 1:
+            tail = parts[1].strip()
+            if tail:
+                reasoning_parts.append(tail)
+            text = parts[0].strip()
+
+    # 4. Monolog internal Inggris tanpa tag yang bocor
+    if strip_untagged and text and _INTERNAL_MONOLOGUE_RE.search(text):
+        # Cek apakah ada sambungan langsung ke kalimat bahasa Indonesia di akhir
+        m_id = re.search(
+            r"(?:^|(?<=[.!?:\n]))\s*((?:Sekarang saya|Baik, saya|Oke, saya|Saya (?:cek|periksa|lanjutkan|mulai|jalankan))\b[\s\S]*)$",
+            text,
+        )
+        if had_tool_calls:
+            # Jika sudah ada tool call, seluruh sisa monolog internal dipindah ke reasoning
+            reasoning_parts.append(text.strip())
+            text = ""
+        elif m_id and m_id.start(1) > 0:
+            leak = text[:m_id.start(1)].strip()
+            if leak and _INTERNAL_MONOLOGUE_RE.search(leak):
+                reasoning_parts.append(leak)
+                text = m_id.group(1).strip()
+        else:
+            # Tidak ada jawaban akhir yang bersih, pindahkan monolog ke reasoning
+            reasoning_parts.append(text.strip())
+            text = ""
+
+    combined_reasoning = "\n\n".join(p for p in reasoning_parts if p).strip() or None
+    return text.strip(), combined_reasoning
+
+
+def _is_rebellion_or_unparsed_tool_output(raw_content, allowed_tool_names=None):
+    """Mendeteksi apakah output model membangkang (narasi tanpa aksi / pseudo-tool gagal diparse / halusinasi cache)."""
+    text = str(raw_content or "").strip()
+    if not text:
+        return False
+    if re.search(
+        r'"tool_calls"|<tool_call|</tool_call|<function=|<function\b|</function>|<invoke\b|</invoke>|'
+        r'<parameter=|<parameter\b|\[tool\s*:|Tool\s+call\s*:',
+        text,
+        flags=re.IGNORECASE,
+    ):
+        return True
+    if _INTERNAL_MONOLOGUE_RE.search(text):
+        return True
+    tool_set = {str(n).strip().lower() for n in (allowed_tool_names or []) if str(n).strip()} or _KNOWN_AGENT_TOOL_FALLBACK
+    # Deteksi baris nama tool berdiri sendiri yang diikuti kode/Salin/path/argumen
+    if tool_set:
+        names_alt = "|".join(re.escape(n) for n in sorted(tool_set, key=len, reverse=True))
+        if re.search(
+            rf"(?:^|\n)[ \t]*(?:`|\*\*)?({names_alt})(?:`|\*\*)?[ \t]*:?[ \t]*\n(?:[ \t]*(?:kode|salin|copy|code)[ \t]*\n|[ \t]*```)",
+            text,
+            flags=re.IGNORECASE,
+        ):
+            return True
+    # Deteksi jawaban pendek "Saya cek..." / "Baik, saya mulai dengan memeriksa..." tanpa memanggil tool
+    if len(text) <= 320 and _NARRATED_INACTION_ID_RE.search(text):
+        return True
+    return False
+
+
+def _sanitize_poisoned_assistant_history(text, allowed_tool_names=None):
+    """Membersihkan pesan assistant lama di history dari fake tool call & label UI agar model tidak meniru pola buruk."""
+    raw = str(text or "")
+    if not raw.strip():
+        return raw
+    check_names = set(allowed_tool_names or ()) | _KNOWN_AGENT_TOOL_FALLBACK
+    had_fake = bool(
+        _INTERNAL_MONOLOGUE_RE.search(raw)
+        or re.search(r"<tool_call|<function=|<invoke|\[tool\s*:|Tool\s+call\s*:", raw, flags=re.IGNORECASE)
+        or re.search(r"(?:^|\n)[ \t]*(?:kode|salin)[ \t]*(?:\n|$)", raw, flags=re.IGNORECASE)
+    )
+    if not had_fake:
+        # Cek apakah ada bare tool block
+        names_alt = "|".join(re.escape(n) for n in sorted(check_names, key=len, reverse=True))
+        if names_alt and re.search(rf"(?:^|\n)[ \t]*(?:{names_alt})[ \t]*:?[ \t]*\n", raw, flags=re.IGNORECASE):
+            had_fake = True
+    if not had_fake:
+        return raw
+
+    _, cleaned = _extract_all_direct_tool_calls(raw, allowed_tool_names=check_names)
+    cleaned, _ = _split_tagged_and_untagged_reasoning(cleaned)
+    cleaned = re.sub(r"<tool_call>[\s\S]*?(?:</tool_call>|$)", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"<function\s*=[^>]*>[\s\S]*?(?:</function>|$)", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"<(?:antml:)?invoke\b[^>]*>[\s\S]*?(?:</(?:antml:)?invoke>|$)", "", cleaned, flags=re.IGNORECASE)
+    cleaned = _strip_ui_noise_lines(cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned if cleaned else "(Previous draft was ignored because it printed plain text instead of invoking a real tool.)"
 
 
 def _build_direct_tool_guide(tools):
@@ -185,7 +597,8 @@ def _build_direct_tool_guide(tools):
         _AGENT_EXEC_DIRECTIVE,
         "",
         "[AVAILABLE TOOLS]",
-        'When calling a tool, emit <tool_call>{"name":"TOOL_NAME","arguments":{...}}</tool_call>.',
+        'When calling a tool, emit EXACTLY: <tool_call>{"name":"TOOL_NAME","arguments":{...}}</tool_call>',
+        "NEVER print a tool name outside <tool_call>...</tool_call>, and NEVER use markdown code blocks to simulate a tool call.",
     ]
     for t in tools:
         if not isinstance(t, dict):
@@ -204,9 +617,30 @@ def _build_direct_tool_guide(tools):
     return "\n".join(lines)
 
 
+def _build_corrective_messages(raw_messages, tools):
+    """Susun pesan korektif 1x retry ketika model membangkang (narasi/monolog/pseudo-tool tanpa tool_call)."""
+    base_msgs = _build_direct_llm_messages(raw_messages, tools=tools, inject_prompt_tools=True)
+    tool_names = sorted(_get_direct_tool_names(tools))
+    names_hint = ", ".join(tool_names[:40]) if tool_names else "(see available tools)"
+    base_msgs.append({
+        "role": "user",
+        "content": (
+            "[SYSTEM CORRECTION — REAL TOOL CALL REQUIRED]\n"
+            "Your previous output was REJECTED because you leaked internal reasoning, narrated intentions instead of acting, "
+            "or printed fake/plain-text tool names instead of invoking a real tool.\n"
+            "Do NOT apologize, do NOT explain, and do NOT use markdown/code blocks or 'kode'/'Salin'.\n"
+            'Emit the required real tool call(s) NOW using ONLY: <tool_call>{"name":"TOOL_NAME","arguments":{...}}</tool_call>\n'
+            f"Valid tool names: {names_hint}"
+        ),
+    })
+    return base_msgs
+
+
 def _build_direct_llm_messages(raw_messages, tools=None, inject_prompt_tools=False):
     out = []
     call_id_to_name = {}
+    allowed_tool_names = _get_direct_tool_names(tools)
+    has_tools = bool(allowed_tool_names)
     for m in (raw_messages or []):
         if not isinstance(m, dict):
             continue
@@ -219,7 +653,6 @@ def _build_direct_llm_messages(raw_messages, tools=None, inject_prompt_tools=Fal
                     call_id_to_name[tc["id"]] = nm
 
     if not inject_prompt_tools:
-        has_tools = isinstance(tools, list) and len(tools) > 0
         sys_directive_added = False
         for m in (raw_messages or []):
             if not isinstance(m, dict):
@@ -233,6 +666,8 @@ def _build_direct_llm_messages(raw_messages, tools=None, inject_prompt_tools=Fal
                 if "[AUTONOMOUS AGENT PLANNING, EXECUTION & LANGUAGE RULES]" not in txt:
                     content_val = (txt + "\n\n" + _AGENT_EXEC_DIRECTIVE).strip()
                 sys_directive_added = True
+            elif role == "assistant" and has_tools and not m.get("tool_calls") and isinstance(content_val, str):
+                content_val = _sanitize_poisoned_assistant_history(content_val, allowed_tool_names=allowed_tool_names)
             msg_copy = {"role": role, "content": content_val}
             if role == "assistant" and isinstance(m.get("tool_calls"), list) and m.get("tool_calls"):
                 msg_copy["tool_calls"] = m["tool_calls"]
@@ -280,6 +715,11 @@ def _build_direct_llm_messages(raw_messages, tools=None, inject_prompt_tools=Fal
                 tc_blocks.append(f"<tool_call>{json.dumps({'name': nm, 'arguments': parsed_a}, ensure_ascii=False)}</tool_call>")
             combined = "\n".join([p for p in [txt, "\n".join(tc_blocks)] if p]).strip()
             out.append({"role": "assistant", "content": combined})
+        elif role == "assistant" and has_tools and isinstance(content, str):
+            out.append({
+                "role": "assistant",
+                "content": _sanitize_poisoned_assistant_history(content, allowed_tool_names=allowed_tool_names),
+            })
         elif role == "tool":
             nm = m.get("name") or call_id_to_name.get(m.get("tool_call_id"), "tool")
             t_txt = f"[TOOL RESULT {nm}]:\n{_flatten_content_text(content)}"
@@ -396,9 +836,65 @@ def _split_direct_think_tags(buf, in_think):
     return events, "", in_think
 
 
-def _call_direct_llm(llm, raw_messages, tools=None, tool_choice=None, stream=False, call_kwargs=None):
+def _strip_residual_pseudo_tools(text, allowed_tool_names=None):
+    out = str(text or "")
+    if not out:
+        return ""
+    out = re.sub(r"<tool_call>[\s\S]*?(?:</tool_call>|$)", "", out, flags=re.IGNORECASE)
+    out = re.sub(r"</tool_call>", "", out, flags=re.IGNORECASE)
+    out = re.sub(r"<(?:antml:)?function_calls>[\s\S]*?(?:</(?:antml:)?function_calls>|$)", "", out, flags=re.IGNORECASE)
+    out = re.sub(r"<(?:antml:)?invoke\b[^>]*>[\s\S]*?(?:</(?:antml:)?invoke>|$)", "", out, flags=re.IGNORECASE)
+    out = re.sub(r"<function\s*=[^>]*>[\s\S]*?(?:</function>|$)", "", out, flags=re.IGNORECASE)
+    out = re.sub(r"<function\b[^>]*>[\s\S]*?(?:</function>|$)", "", out, flags=re.IGNORECASE)
+    out = re.sub(r"<parameter\s*=[^>]*>[\s\S]*?(?:</parameter>|$)", "", out, flags=re.IGNORECASE)
+    out = re.sub(r"\[tool\s*:\s*[a-zA-Z0-9_]+\][\s\S]*?(?=\n\n|$)", "", out, flags=re.IGNORECASE)
+    out = re.sub(r"Tool\s+call\s*:\s*[a-zA-Z0-9_]+\s*\n+```(?:[a-zA-Z0-9_-]+)?\s*[\s\S]*?(?:```|$)", "", out, flags=re.IGNORECASE)
+    out = _strip_ui_noise_lines(out)
+    return re.sub(r"\n{3,}", "\n\n", out).strip()
+
+
+def _finalize_direct_agent_output(raw_content, reasoning_content, tool_calls, allowed_tool_names):
+    """Normalisasi output direct model: ekstrak pseudo/XML/JSON/bare tool calls & bersihkan reasoning yang bocor."""
+    raw_txt = str(raw_content or "")
+    tcs = list(tool_calls or [])
+
+    # 1. Pisahkan HANYA tag <think>...</think> / stray </think> / unclosed <think> dulu
+    #    agar pseudo-tool call di bawah monolog Inggris tetap dapat diekstrak!
+    clean_txt, combined_reasoning = _split_tagged_and_untagged_reasoning(
+        raw_txt,
+        existing_reasoning=reasoning_content,
+        had_tool_calls=bool(tcs),
+        strip_untagged=False,
+    )
+
+    # 2. Jika belum ada native tool_calls, coba ekstrak dari teks (termasuk bare tool call dari log!)
+    if not tcs and clean_txt:
+        extracted_tcs, stripped = _extract_all_direct_tool_calls(
+            clean_txt,
+            allowed_tool_names=allowed_tool_names if allowed_tool_names else None,
+        )
+        if extracted_tcs:
+            tcs = extracted_tcs
+            clean_txt = stripped
+
+    # 3. Setelah ekstraksi tool call, bersihkan ulang monolog internal & sisa markup pseudo-tool
+    clean_txt, combined_reasoning = _split_tagged_and_untagged_reasoning(
+        clean_txt,
+        existing_reasoning=combined_reasoning,
+        had_tool_calls=bool(tcs),
+    )
+    if clean_txt and re.search(r"<tool_call|<function=|<invoke|\[tool\s*:|Tool\s+call\s*:|^\s*(?:kode|salin)\s*$", clean_txt, flags=re.IGNORECASE | re.MULTILINE):
+        clean_txt = _strip_residual_pseudo_tools(clean_txt, allowed_tool_names=allowed_tool_names)
+    return clean_txt, combined_reasoning, tcs
+
+
+def _call_direct_llm(llm, raw_messages, tools=None, tool_choice=None, stream=False, call_kwargs=None, force_prompt_tools=False):
     kw = dict(call_kwargs or {})
     kw["stream"] = bool(stream)
+    if force_prompt_tools:
+        forced_msgs = _build_direct_llm_messages(raw_messages, tools=tools, inject_prompt_tools=True)
+        return llm.create_chat_completion(messages=forced_msgs, **kw)
+
     has_tool_history = any(
         isinstance(m, dict) and (m.get("role") == "tool" or m.get("tool_calls"))
         for m in (raw_messages or [])
@@ -418,6 +914,18 @@ def _call_direct_llm(llm, raw_messages, tools=None, tool_choice=None, stream=Fal
 
     fallback_msgs = _build_direct_llm_messages(raw_messages, tools=tools, inject_prompt_tools=True)
     return llm.create_chat_completion(messages=fallback_msgs, **kw)
+
+
+def _format_stream_tool_calls(tool_calls):
+    out = []
+    for idx, tc in enumerate(tool_calls or []):
+        if not isinstance(tc, dict):
+            continue
+        item = dict(tc)
+        if "index" not in item:
+            item["index"] = idx
+        out.append(item)
+    return out
 
 
 def _stream_direct_model_completion(
@@ -445,6 +953,8 @@ def _stream_direct_model_completion(
     max_tokens = _compute_direct_max_tokens(llm, messages, client_max_tokens, tools=tools)
     temperature = float(req_data.get("temperature")) if req_data.get("temperature") is not None else 0.3
     top_p = float(req_data.get("top_p")) if req_data.get("top_p") is not None else 0.9
+    allowed_tool_names = _get_direct_tool_names(tools)
+    agent_intercept = bool(allowed_tool_names)
     call_kwargs = {
         "temperature": temperature,
         "top_p": top_p,
@@ -459,6 +969,9 @@ def _stream_direct_model_completion(
         finish_reason = "stop"
         tag_carry = ""
         in_think = False
+        buffered_content = []
+        buffered_reasoning = []
+        native_tool_calls = []
 
         yield f"data: {json.dumps({'id': response_id, 'object': 'chat.completion.chunk', 'created': created_time, 'model': model_name, 'choices': [{'index': 0, 'delta': {'role': 'assistant'}, 'finish_reason': None}]})}\n\n"
 
@@ -494,6 +1007,29 @@ def _stream_direct_model_completion(
                         pass
                 chunk_q.put(("end", None))
 
+        def _repair_worker(repair_q):
+            acquired = False
+            try:
+                state.llm_lock.acquire()
+                acquired = True
+                if cancel_ev.is_set():
+                    return
+                repair_kw = dict(call_kwargs)
+                repair_kw["temperature"] = min(float(call_kwargs.get("temperature", 0.2)), 0.1)
+                repair_kw["stream"] = False
+                repair_msgs = _build_corrective_messages(messages, tools)
+                res_fix = llm.create_chat_completion(messages=repair_msgs, **repair_kw)
+                repair_q.put(("ok", res_fix))
+            except Exception as exc:
+                repair_q.put(("error", exc))
+            finally:
+                if acquired:
+                    try:
+                        state.llm_lock.release()
+                    except RuntimeError:
+                        pass
+                repair_q.put(("end", None))
+
         t = threading.Thread(target=_worker, daemon=True)
         t.start()
 
@@ -517,24 +1053,30 @@ def _stream_direct_model_completion(
                     if choices:
                         c0 = choices[0]
                         msg = c0.get("message") or {}
-                        delta_out = {}
-                        if msg.get("reasoning_content"):
-                            delta_out["reasoning_content"] = msg["reasoning_content"]
-                        content_txt = msg.get("content") or ""
-                        if content_txt and not delta_out.get("reasoning_content"):
-                            evs, rem, in_think = _split_direct_think_tags(content_txt, in_think)
-                            if rem:
-                                evs.append(("reasoning" if in_think else "content", rem))
-                            for ek, ev in evs:
-                                if ek == "reasoning":
-                                    yield f"data: {json.dumps({'id': response_id, 'object': 'chat.completion.chunk', 'created': created_time, 'model': model_name, 'choices': [{'index': 0, 'delta': {'reasoning_content': ev}, 'finish_reason': None}]})}\n\n"
-                                else:
-                                    yield f"data: {json.dumps({'id': response_id, 'object': 'chat.completion.chunk', 'created': created_time, 'model': model_name, 'choices': [{'index': 0, 'delta': {'content': ev}, 'finish_reason': None}]})}\n\n"
-                        elif content_txt:
-                            yield f"data: {json.dumps({'id': response_id, 'object': 'chat.completion.chunk', 'created': created_time, 'model': model_name, 'choices': [{'index': 0, 'delta': {'content': content_txt}, 'finish_reason': None}]})}\n\n"
+                        r_txt = msg.get("reasoning_content") or ""
+                        c_txt = msg.get("content") or ""
                         if msg.get("tool_calls"):
+                            native_tool_calls.extend(msg["tool_calls"])
                             saw_tool_call = True
-                            yield f"data: {json.dumps({'id': response_id, 'object': 'chat.completion.chunk', 'created': created_time, 'model': model_name, 'choices': [{'index': 0, 'delta': {'tool_calls': msg['tool_calls']}, 'finish_reason': None}]})}\n\n"
+                            yield f"data: {json.dumps({'id': response_id, 'object': 'chat.completion.chunk', 'created': created_time, 'model': model_name, 'choices': [{'index': 0, 'delta': {'tool_calls': _format_stream_tool_calls(msg['tool_calls'])}, 'finish_reason': None}]})}\n\n"
+                        if agent_intercept:
+                            if r_txt:
+                                buffered_reasoning.append(r_txt)
+                                yield f"data: {json.dumps({'id': response_id, 'object': 'chat.completion.chunk', 'created': created_time, 'model': model_name, 'choices': [{'index': 0, 'delta': {'reasoning_content': r_txt}, 'finish_reason': None}]})}\n\n"
+                            if c_txt:
+                                buffered_content.append(c_txt)
+                        else:
+                            if r_txt:
+                                yield f"data: {json.dumps({'id': response_id, 'object': 'chat.completion.chunk', 'created': created_time, 'model': model_name, 'choices': [{'index': 0, 'delta': {'reasoning_content': r_txt}, 'finish_reason': None}]})}\n\n"
+                            if c_txt and not r_txt:
+                                evs, rem, in_think = _split_direct_think_tags(c_txt, in_think)
+                                if rem:
+                                    evs.append(("reasoning" if in_think else "content", rem))
+                                for ek, ev in evs:
+                                    field = "reasoning_content" if ek == "reasoning" else "content"
+                                    yield f"data: {json.dumps({'id': response_id, 'object': 'chat.completion.chunk', 'created': created_time, 'model': model_name, 'choices': [{'index': 0, 'delta': {field: ev}, 'finish_reason': None}]})}\n\n"
+                            elif c_txt:
+                                yield f"data: {json.dumps({'id': response_id, 'object': 'chat.completion.chunk', 'created': created_time, 'model': model_name, 'choices': [{'index': 0, 'delta': {'content': c_txt}, 'finish_reason': None}]})}\n\n"
                         fr = c0.get("finish_reason")
                         if fr:
                             finish_reason = fr
@@ -549,10 +1091,13 @@ def _stream_direct_model_completion(
                     finish_reason = c0["finish_reason"]
 
                 if delta.get("reasoning_content"):
+                    if agent_intercept:
+                        buffered_reasoning.append(delta["reasoning_content"])
                     yield f"data: {json.dumps({'id': response_id, 'object': 'chat.completion.chunk', 'created': created_time, 'model': model_name, 'choices': [{'index': 0, 'delta': {'reasoning_content': delta['reasoning_content']}, 'finish_reason': None}]})}\n\n"
 
                 if delta.get("tool_calls"):
                     saw_tool_call = True
+                    native_tool_calls.extend(delta["tool_calls"])
                     yield f"data: {json.dumps({'id': response_id, 'object': 'chat.completion.chunk', 'created': created_time, 'model': model_name, 'choices': [{'index': 0, 'delta': {'tool_calls': delta['tool_calls']}, 'finish_reason': None}]})}\n\n"
 
                 tok = delta.get("content")
@@ -561,13 +1106,76 @@ def _stream_direct_model_completion(
                     for ek, ev in evs:
                         if not ev:
                             continue
-                        field = "reasoning_content" if ek == "reasoning" else "content"
-                        yield f"data: {json.dumps({'id': response_id, 'object': 'chat.completion.chunk', 'created': created_time, 'model': model_name, 'choices': [{'index': 0, 'delta': {field: ev}, 'finish_reason': None}]})}\n\n"
+                        if ek == "reasoning":
+                            if agent_intercept:
+                                buffered_reasoning.append(ev)
+                            yield f"data: {json.dumps({'id': response_id, 'object': 'chat.completion.chunk', 'created': created_time, 'model': model_name, 'choices': [{'index': 0, 'delta': {'reasoning_content': ev}, 'finish_reason': None}]})}\n\n"
+                        elif agent_intercept:
+                            buffered_content.append(ev)
+                        else:
+                            yield f"data: {json.dumps({'id': response_id, 'object': 'chat.completion.chunk', 'created': created_time, 'model': model_name, 'choices': [{'index': 0, 'delta': {'content': ev}, 'finish_reason': None}]})}\n\n"
 
             if tag_carry:
-                field = "reasoning_content" if in_think else "content"
-                yield f"data: {json.dumps({'id': response_id, 'object': 'chat.completion.chunk', 'created': created_time, 'model': model_name, 'choices': [{'index': 0, 'delta': {field: tag_carry}, 'finish_reason': None}]})}\n\n"
+                if in_think:
+                    if agent_intercept:
+                        buffered_reasoning.append(tag_carry)
+                    yield f"data: {json.dumps({'id': response_id, 'object': 'chat.completion.chunk', 'created': created_time, 'model': model_name, 'choices': [{'index': 0, 'delta': {'reasoning_content': tag_carry}, 'finish_reason': None}]})}\n\n"
+                elif agent_intercept:
+                    buffered_content.append(tag_carry)
+                else:
+                    yield f"data: {json.dumps({'id': response_id, 'object': 'chat.completion.chunk', 'created': created_time, 'model': model_name, 'choices': [{'index': 0, 'delta': {'content': tag_carry}, 'finish_reason': None}]})}\n\n"
                 tag_carry = ""
+
+            # Saat mode agent (tools aktif), proses buffer agar fake/XML/bare tool calls & monolog tidak pernah bocor
+            if agent_intercept and not saw_tool_call:
+                raw_buf = "".join(buffered_content)
+                existing_r = "".join(buffered_reasoning).strip()
+                clean_txt, combined_r, extracted_tcs = _finalize_direct_agent_output(
+                    raw_buf,
+                    existing_r,
+                    native_tool_calls,
+                    allowed_tool_names,
+                )
+
+                # Jika masih tidak ada tool call dan model jelas membangkang / bocor monolog / pseudo-tool gagal diparse -> 1x corrective retry
+                if not extracted_tcs and (
+                    _is_rebellion_or_unparsed_tool_output(raw_buf, allowed_tool_names)
+                    or _is_rebellion_or_unparsed_tool_output(clean_txt, allowed_tool_names)
+                ) and not cancel_ev.is_set():
+                    repair_q = queue.Queue()
+                    rt = threading.Thread(target=_repair_worker, args=(repair_q,), daemon=True)
+                    rt.start()
+                    fix_res = None
+                    while True:
+                        try:
+                            rk, rp = repair_q.get(timeout=_DIRECT_PING_INTERVAL)
+                        except queue.Empty:
+                            yield ": ping\n\n"
+                            continue
+                        if rk == "end":
+                            break
+                        if rk == "ok":
+                            fix_res = rp
+                    if isinstance(fix_res, dict):
+                        fc0 = (fix_res.get("choices") or [{}])[0]
+                        fmsg = fc0.get("message") or {}
+                        f_clean, f_r, f_tcs = _finalize_direct_agent_output(
+                            fmsg.get("content") or "",
+                            fmsg.get("reasoning_content") or "",
+                            fmsg.get("tool_calls") or [],
+                            allowed_tool_names,
+                        )
+                        if f_tcs or (f_clean and not _is_rebellion_or_unparsed_tool_output(f_clean, allowed_tool_names)):
+                            clean_txt, combined_r, extracted_tcs = f_clean, f_r, f_tcs
+
+                extra_r = combined_r[len(existing_r):].strip() if (combined_r and existing_r and combined_r.startswith(existing_r)) else (combined_r if combined_r and combined_r != existing_r else "")
+                if extra_r:
+                    yield f"data: {json.dumps({'id': response_id, 'object': 'chat.completion.chunk', 'created': created_time, 'model': model_name, 'choices': [{'index': 0, 'delta': {'reasoning_content': extra_r}, 'finish_reason': None}]})}\n\n"
+                if extracted_tcs:
+                    saw_tool_call = True
+                    yield f"data: {json.dumps({'id': response_id, 'object': 'chat.completion.chunk', 'created': created_time, 'model': model_name, 'choices': [{'index': 0, 'delta': {'tool_calls': _format_stream_tool_calls(extracted_tcs)}, 'finish_reason': None}]})}\n\n"
+                elif clean_txt:
+                    yield f"data: {json.dumps({'id': response_id, 'object': 'chat.completion.chunk', 'created': created_time, 'model': model_name, 'choices': [{'index': 0, 'delta': {'content': clean_txt}, 'finish_reason': None}]})}\n\n"
         except (GeneratorExit, BrokenPipeError, ConnectionResetError):
             cancel_ev.set()
             return
@@ -608,6 +1216,7 @@ def _run_direct_model_completion(
     max_tokens = _compute_direct_max_tokens(llm, messages, client_max_tokens, tools=tools)
     temperature = float(req_data.get("temperature")) if req_data.get("temperature") is not None else 0.3
     top_p = float(req_data.get("top_p")) if req_data.get("top_p") is not None else 0.9
+    allowed_tool_names = _get_direct_tool_names(tools)
     call_kwargs = {
         "temperature": temperature,
         "top_p": top_p,
@@ -627,30 +1236,38 @@ def _run_direct_model_completion(
 
     c0 = (res.get("choices") or [{}])[0] if isinstance(res, dict) else {}
     msg = c0.get("message") or {}
-    raw_content = str(msg.get("content") or "")
-    reasoning_content = msg.get("reasoning_content")
-    tool_calls = list(msg.get("tool_calls") or [])
+    raw_orig_content = str(msg.get("content") or "")
+    raw_content, reasoning_content, tool_calls = _finalize_direct_agent_output(
+        raw_orig_content,
+        msg.get("reasoning_content"),
+        msg.get("tool_calls") or [],
+        allowed_tool_names,
+    )
 
-    m_think = re.search(r"<think>([\s\S]*?)</think>", raw_content, flags=re.IGNORECASE)
-    if m_think:
-        if not reasoning_content:
-            reasoning_content = m_think.group(1).strip()
-        raw_content = re.sub(r"<think>[\s\S]*?</think>", "", raw_content, flags=re.IGNORECASE).strip()
-    elif "</think>" in raw_content.lower() and "<think>" not in raw_content.lower():
-        parts = re.split(r"</think>", raw_content, maxsplit=1, flags=re.IGNORECASE)
-        if len(parts) > 1:
-            if not reasoning_content:
-                reasoning_content = parts[0].strip()
-            raw_content = parts[1].strip()
-
-    if not tool_calls and raw_content and (
-        any(k in raw_content for k in ("tool_calls", "<tool_call", '"function"', "<function=", "<invoke"))
-        or re.search(r'Tool\s+call\s*:|\[tool\s*:', raw_content, flags=re.IGNORECASE)
+    # 1x corrective retry bila mode agent (tools aktif) tapi model membangkang / bocor monolog / pseudo-tool gagal diparse
+    if allowed_tool_names and not tool_calls and (
+        _is_rebellion_or_unparsed_tool_output(raw_orig_content, allowed_tool_names)
+        or _is_rebellion_or_unparsed_tool_output(raw_content, allowed_tool_names)
     ):
-        extracted_tcs, stripped = _extract_all_direct_tool_calls(raw_content)
-        if extracted_tcs:
-            tool_calls = extracted_tcs
-            raw_content = stripped
+        repair_kw = dict(call_kwargs)
+        repair_kw["temperature"] = min(float(call_kwargs.get("temperature", 0.2)), 0.1)
+        repair_kw["stream"] = False
+        repair_msgs = _build_corrective_messages(messages, tools)
+        with state.llm_lock:
+            fix_res = llm.create_chat_completion(messages=repair_msgs, **repair_kw)
+        if isinstance(fix_res, dict):
+            fc0 = (fix_res.get("choices") or [{}])[0]
+            fmsg = fc0.get("message") or {}
+            f_clean, f_r, f_tcs = _finalize_direct_agent_output(
+                fmsg.get("content") or "",
+                fmsg.get("reasoning_content"),
+                fmsg.get("tool_calls") or [],
+                allowed_tool_names,
+            )
+            if f_tcs or (f_clean and not _is_rebellion_or_unparsed_tool_output(f_clean, allowed_tool_names)):
+                res = fix_res
+                c0 = fc0
+                raw_content, reasoning_content, tool_calls = f_clean, f_r, f_tcs
 
     usage = res.get("usage") if isinstance(res, dict) and isinstance(res.get("usage"), dict) else None
     if not usage:
@@ -1091,4 +1708,271 @@ def openai_models():
         "object": "list",
         "data": data,
         "current_model": active_model
+    })
+
+
+# =====================================================================
+# Dedicated Antigravity Unified Gateway (/antigravity)
+# =====================================================================
+
+ANTIGRAVITY_MODELS = {
+    "qwen-coding": {
+        "display_name": "Qwen4 35B - Coding",
+        "max_tokens": 131072,
+        "supports_thinking": True,
+        "default_temperature": 0.2,
+        "default_reasoning_effort": "medium",
+        "upstream_env": "SHIRO_ANTIGRAVITY_CODING_URL",
+    },
+    "qwen-reasoning": {
+        "display_name": "Qwen4 35B - Reasoning",
+        "max_tokens": 131072,
+        "supports_thinking": True,
+        "default_temperature": 0.4,
+        "default_reasoning_effort": "high",
+        "upstream_env": "SHIRO_ANTIGRAVITY_REASONING_URL",
+    },
+    "qwen-fast": {
+        "display_name": "Qwen4 35B - Fast",
+        "max_tokens": 65536,
+        "supports_thinking": False,
+        "default_temperature": 0.2,
+        "default_reasoning_effort": "none",
+        "upstream_env": "SHIRO_ANTIGRAVITY_FAST_URL",
+    },
+}
+
+
+def _normalize_antigravity_upstream_url(raw_url: str) -> str:
+    url = str(raw_url or "").strip().rstrip("/")
+    if not url:
+        return ""
+    if url.endswith("/chat/completions"):
+        return url
+    if url.endswith("/v1") or url.endswith("/v2") or url.endswith("/v3"):
+        return f"{url}/chat/completions"
+    return f"{url}/v3/chat/completions"
+
+
+def _proxy_antigravity_upstream(target_url: str, payload: dict, stream_mode: bool):
+    """Teruskan request Antigravity ke backend /v3 khusus role (dengan SSE streaming tanpa buffer)."""
+    url = _normalize_antigravity_upstream_url(target_url)
+    upstream_key = os.environ.get("SHIRO_ANTIGRAVITY_UPSTREAM_KEY", "").strip()
+    headers = {"Content-Type": "application/json"}
+    if upstream_key:
+        headers["Authorization"] = f"Bearer {upstream_key}"
+    else:
+        incoming_auth = request.headers.get("Authorization", "").strip()
+        if incoming_auth:
+            headers["Authorization"] = incoming_auth
+        else:
+            x_key = request.headers.get("X-API-Key", "").strip()
+            if x_key:
+                headers["Authorization"] = f"Bearer {x_key}"
+
+    timeout_sec = float(os.environ.get("SHIRO_ANTIGRAVITY_PROXY_TIMEOUT", "300"))
+    try:
+        upstream_res = requests.post(
+            url,
+            json=payload,
+            headers=headers,
+            stream=bool(stream_mode),
+            timeout=timeout_sec,
+        )
+    except requests.RequestException as exc:
+        return jsonify({
+            "error": {
+                "message": f"Antigravity upstream gateway error: {exc}",
+                "type": "upstream_error",
+                "code": "bad_gateway",
+            }
+        }), 502
+
+    if stream_mode:
+        if upstream_res.status_code >= 400:
+            try:
+                err_body = upstream_res.json()
+            except Exception:
+                err_body = {
+                    "error": {
+                        "message": upstream_res.text or "Upstream error",
+                        "type": "upstream_error",
+                    }
+                }
+            upstream_res.close()
+            return jsonify(err_body), upstream_res.status_code
+
+        def _gen():
+            try:
+                for chunk in upstream_res.iter_content(chunk_size=None):
+                    if chunk:
+                        yield chunk
+            finally:
+                upstream_res.close()
+
+        return Response(
+            _gen(),
+            status=upstream_res.status_code,
+            mimetype="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    try:
+        return jsonify(upstream_res.json()), upstream_res.status_code
+    except Exception:
+        return Response(
+            upstream_res.text,
+            status=upstream_res.status_code,
+            mimetype=upstream_res.headers.get("Content-Type", "application/json"),
+        )
+
+
+def handle_antigravity_chat_completions():
+    """
+    Gateway khusus Antigravity (wireProtocol: "openai").
+    - Autentikasi terisolasi via verify_antigravity_api_key (agy-sk-...).
+    - Mendukung routing ke 3 upstream role (/v3) via env SHIRO_ANTIGRAVITY_*_URL.
+    - Jika env upstream tidak disetel, langsung memakai model lokal mode direct v3.
+    """
+    if not verify_antigravity_api_key(allow_web_ui=False):
+        return jsonify({
+            "error": {
+                "message": (
+                    "Invalid or missing Antigravity API Key. "
+                    "Provide 'Authorization: Bearer <ANTIGRAVITY_API_KEY>' or 'X-API-Key: <ANTIGRAVITY_API_KEY>'."
+                ),
+                "type": "invalid_request_error",
+                "code": "unauthorized",
+            }
+        }), 401
+
+    try:
+        data = request.json or {}
+        messages = data.get("messages", [])
+        if not messages:
+            return jsonify({
+                "error": {
+                    "message": "No messages provided in request",
+                    "type": "invalid_request_error",
+                }
+            }), 400
+
+        model_name = str(data.get("model") or "qwen-coding").strip()
+        profile_key = model_name.lower()
+        profile = ANTIGRAVITY_MODELS.get(profile_key)
+        stream_mode = bool(data.get("stream", False))
+
+        req_data = dict(data)
+        if profile is not None:
+            if req_data.get("temperature") is None:
+                req_data["temperature"] = profile["default_temperature"]
+            if req_data.get("reasoning_effort") is None and req_data.get("thinking_budget") is None:
+                req_data["reasoning_effort"] = profile["default_reasoning_effort"]
+            if profile["supports_thinking"] and profile_key == "qwen-reasoning":
+                req_data.setdefault("include_reasoning", True)
+            elif not profile["supports_thinking"] and req_data.get("include_reasoning") is None:
+                req_data["include_reasoning"] = False
+
+            upstream_url = os.environ.get(profile["upstream_env"], "").strip()
+            if upstream_url:
+                return _proxy_antigravity_upstream(upstream_url, req_data, stream_mode=stream_mode)
+
+        tools = req_data.get("tools")
+        tool_choice = req_data.get("tool_choice")
+        client_max_tokens = req_data.get("max_tokens") or req_data.get("max_completion_tokens")
+
+        if stream_mode:
+            return _stream_direct_model_completion(
+                messages=messages,
+                model_name=model_name,
+                effective_version="v3",
+                tools=tools,
+                tool_choice=tool_choice,
+                client_max_tokens=client_max_tokens,
+                data=req_data,
+            )
+        return _run_direct_model_completion(
+            messages=messages,
+            model_name=model_name,
+            effective_version="v3",
+            tools=tools,
+            tool_choice=tool_choice,
+            client_max_tokens=client_max_tokens,
+            data=req_data,
+        )
+    except Exception as e:
+        print(f"Error in /antigravity/v1/chat/completions: {e}")
+        return jsonify({
+            "error": {
+                "message": str(e),
+                "type": "server_error",
+            }
+        }), 500
+
+
+@openai_bp.route('/antigravity/v1/chat/completions', methods=['POST'])
+@openai_bp.route('/antigravity/chat/completions', methods=['POST'])
+def antigravity_chat_completions():
+    return handle_antigravity_chat_completions()
+
+
+@openai_bp.route('/antigravity/v1/models', methods=['GET'])
+@openai_bp.route('/antigravity/models', methods=['GET'])
+def antigravity_models():
+    """Daftar model khusus gateway Antigravity (autentikasi terisolasi)."""
+    if not verify_antigravity_api_key(allow_web_ui=False):
+        return jsonify({
+            "error": {
+                "message": (
+                    "Invalid or missing Antigravity API Key. "
+                    "Provide 'Authorization: Bearer <ANTIGRAVITY_API_KEY>' or 'X-API-Key: <ANTIGRAVITY_API_KEY>'."
+                ),
+                "type": "invalid_request_error",
+                "code": "unauthorized",
+            }
+        }), 401
+
+    now_ts = int(time.time())
+    data = []
+    seen = set()
+    for mid, meta in ANTIGRAVITY_MODELS.items():
+        seen.add(mid)
+        data.append({
+            "id": mid,
+            "name": meta["display_name"],
+            "display_name": meta["display_name"],
+            "object": "model",
+            "created": now_ts,
+            "owned_by": "shiro-antigravity",
+            "context_window": meta["max_tokens"],
+            "max_tokens": meta["max_tokens"],
+            "supports_thinking": meta["supports_thinking"],
+        })
+
+    config = load_model_config()
+    current = config.get("current_model", "")
+    current_name = get_model_display_name(current) if current else ""
+    if current_name and current_name not in seen:
+        ctx_win = (
+            get_active_model_ctx(state.llm)
+            if state.llm is not None
+            else get_optimal_model_tokens(current)[0]
+        )
+        data.append({
+            "id": current_name,
+            "name": current_name,
+            "display_name": current_name,
+            "object": "model",
+            "created": now_ts,
+            "owned_by": "shiro-antigravity",
+            "context_window": ctx_win,
+            "max_tokens": ctx_win,
+            "supports_thinking": True,
+            "is_current": True,
+        })
+
+    return jsonify({
+        "object": "list",
+        "data": data,
+        "default_model": "qwen-coding",
     })
